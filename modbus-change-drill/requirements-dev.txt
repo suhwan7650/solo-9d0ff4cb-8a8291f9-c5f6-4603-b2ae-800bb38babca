@@ -1,0 +1,4 @@
+-r gateway/requirements.txt
+-r simulator/requirements.txt
+pytest
+pytest-asyncio

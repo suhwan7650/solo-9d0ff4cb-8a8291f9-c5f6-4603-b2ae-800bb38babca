@@ -1,0 +1,35 @@
+# 泵站 Modbus 换号演练：两台样表 + FastAPI 网关
+# 启动后访问 http://localhost:8000/docs
+services:
+  meter-a:
+    build: ./simulator
+    environment:
+      METER_ID: meter-a
+      SERIAL: PMTR0001
+      STATION_ID: "1"
+      MODBUS_PORT: "1502"
+      CONTROL_PORT: "9001"
+
+  meter-b:
+    build: ./simulator
+    environment:
+      METER_ID: meter-b
+      SERIAL: PMTR0002
+      STATION_ID: "2"
+      MODBUS_PORT: "1502"
+      CONTROL_PORT: "9001"
+
+  gateway:
+    build: ./gateway
+    ports:
+      - "8000:8000"
+    environment:
+      METERS_JSON: >
+        [{"id":"meter-a","host":"meter-a","port":1502,"station_id":1,"control_url":"http://meter-a:9001"},
+         {"id":"meter-b","host":"meter-b","port":1502,"station_id":2,"control_url":"http://meter-b:9001"}]
+      SAMPLE_INTERVAL_S: "5"
+      VERIFY_WINDOW_S: "5"
+      BUS_TIMEOUT_S: "1.5"
+    depends_on:
+      - meter-a
+      - meter-b
