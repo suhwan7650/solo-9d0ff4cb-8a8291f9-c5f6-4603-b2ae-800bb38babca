@@ -15,6 +15,16 @@
   drop_write_responses    写站号已生效，但不回写应答（客户端看到的只是超时）
   new_id_silent_seconds   改号后 N 秒内新站号不应答（模拟核验超时）
   old_id_linger           改号后旧站号仍继续应答（证据冲突，阻断提交）
+  drop_read_responses     读请求已收到，但故意不回应答
+  read_response_delay_s   读应答延迟 N 秒发出（可模拟"应答迟到"）
+
+逐请求收发记录
+--------------
+每收到一个 Modbus TCP 请求（无论本表是否应答），都在内存环形日志里记一笔：
+连接号、对端地址/端口、事务号、站号、功能码、寄存器范围、收到时间，
+以及处理结果（sent / exception / dropped / silent / send_failed / pending）。
+控制口 `GET /control/trace` 可查询这些记录；网关用"连接（源端口）+ 事务号 +
+时间窗"锁定某一笔，因此巡检或另一笔取证用了相同事务号也不会认错。
 """
 from __future__ import annotations
 
@@ -24,9 +34,10 @@ import math
 import os
 import struct
 import time
+from collections import deque
 from dataclasses import asdict, dataclass
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Query
 from pydantic import BaseModel
 
 
@@ -34,6 +45,8 @@ class FaultsUpdate(BaseModel):
     drop_write_responses: bool | None = None
     new_id_silent_seconds: float | None = None
     old_id_linger: bool | None = None
+    drop_read_responses: bool | None = None
+    read_response_delay_s: float | None = None
 
 
 class ResetRequest(BaseModel):
@@ -49,6 +62,8 @@ EX_ILLEGAL_FUNCTION = 0x01
 EX_ILLEGAL_ADDRESS = 0x02
 EX_ILLEGAL_VALUE = 0x03
 
+TRACE_CAPACITY = 512
+
 log = logging.getLogger("meter-sim")
 
 
@@ -57,13 +72,30 @@ class Faults:
     drop_write_responses: bool = False
     new_id_silent_seconds: float = 0.0
     old_id_linger: bool = False
+    drop_read_responses: bool = False
+    read_response_delay_s: float = 0.0
 
 
 @dataclass
 class Counters:
+    requests_received: int = 0
     requests_answered: int = 0
     station_writes: int = 0
     dropped_write_responses: int = 0
+    dropped_read_responses: int = 0
+    delayed_read_responses: int = 0
+
+
+@dataclass
+class PduOutcome:
+    """一个请求的处理结果；应答动作由 TCP 层执行并写入收发记录。"""
+    kind: str
+    resp: bytes | None = None
+    delay_s: float = 0.0
+    reason: str | None = None       # silent / dropped 的原因
+    drop_reason: str | None = None  # 故障注入导致的主动丢弃
+    address: int | None = None
+    quantity: int | None = None
 
 
 class MeterSim:
@@ -77,6 +109,9 @@ class MeterSim:
         self.faults = Faults()
         self.counters = Counters()
         self._silent_until = 0.0
+        self.trace: deque[dict] = deque(maxlen=TRACE_CAPACITY)
+        self._trace_seq = 0
+        self._conn_seq = 0
 
     # ---------------- 寄存器 ----------------
     def _serial_regs(self) -> list[int]:
@@ -104,13 +139,93 @@ class MeterSim:
             return MeterSim._reading_regs()[addr - READING_ADDR]
         return None
 
+    # ---------------- 请求分类与收发记录 ----------------
+    @staticmethod
+    def _classify(pdu: bytes) -> tuple[str, int | None, int | None]:
+        if not pdu:
+            return "malformed", None, None
+        fc = pdu[0]
+        try:
+            if fc in (0x03, 0x04):
+                addr, qty = struct.unpack(">HH", pdu[1:5])
+                if fc == 0x03 and addr == SERIAL_ADDR and qty == SERIAL_REGS:
+                    return "read_serial", addr, qty
+                return ("read_holding" if fc == 0x03 else "read_input"), addr, qty
+            if fc == 0x06:
+                addr, _value = struct.unpack(">HH", pdu[1:5])
+                return ("write_station" if addr == STATION_ADDR else "write_holding",
+                        addr, None)
+        except struct.error:
+            return "malformed", None, None
+        return "other", None, None
+
+    def _begin_trace(self, connection_id: int, peer, tid: int, uid: int,
+                     pdu: bytes) -> dict:
+        kind, addr, qty = self._classify(pdu)
+        self._trace_seq += 1
+        peer_ip, peer_port = (peer if peer else ("?", "?"))[:2]
+        entry = {
+            "seq": self._trace_seq,
+            "connection_id": connection_id,
+            "peer_ip": peer_ip,
+            "peer_port": peer_port,
+            "transaction_id": tid,
+            "unit_id": uid,
+            "function": pdu[0] if pdu else None,
+            "kind": kind,
+            "address": addr,
+            "quantity": qty,
+            "received_at_ms": int(time.time() * 1000),
+            "response_state": "pending",   # pending|sent|exception|dropped|silent|send_failed
+            "response_reason": None,
+            "delay_ms": 0,
+            "sent_at_ms": None,
+            "settled_at_ms": None,
+        }
+        self.trace.append(entry)
+        self.counters.requests_received += 1
+        return entry
+
+    @staticmethod
+    def _settle(entry: dict, state: str, reason: str | None = None,
+                sent: bool = False):
+        entry["response_state"] = state
+        entry["response_reason"] = reason
+        entry["settled_at_ms"] = int(time.time() * 1000)
+        if sent:
+            entry["sent_at_ms"] = entry["settled_at_ms"]
+
+    def trace_snapshot(self, limit: int = 50, peer_port: int | None = None,
+                       transaction_id: int | None = None, kind: str | None = None,
+                       since_ms: int | None = None, until_ms: int | None = None) -> list[dict]:
+        out: list[dict] = []
+        for rec in self.trace:
+            if peer_port is not None and rec["peer_port"] != peer_port:
+                continue
+            if transaction_id is not None and rec["transaction_id"] != transaction_id:
+                continue
+            if kind is not None and rec["kind"] != kind:
+                continue
+            if since_ms is not None and rec["received_at_ms"] < since_ms:
+                continue
+            if until_ms is not None and rec["received_at_ms"] > until_ms:
+                continue
+            out.append(dict(rec))
+        if limit > 0:
+            out = out[-limit:]
+        return out
+
     # ---------------- PDU 处理 ----------------
-    async def handle_pdu(self, uid: int, pdu: bytes) -> bytes | None:
-        """返回应答 PDU；返回 None 表示不应答（客户端将超时）。"""
+    async def handle_pdu(self, uid: int, pdu: bytes) -> PduOutcome:
+        """计算应答；不负责延时/写回。返回 resp=None 表示本表不应答。"""
         now = time.monotonic()
+        kind, addr, qty = self._classify(pdu)
+        if not pdu:
+            return PduOutcome(kind, bytes([0x80 | 0x03, EX_ILLEGAL_VALUE]))
+
         if uid == self.station_id:
             if now < self._silent_until:
-                return None  # 新站号静默窗口
+                return PduOutcome(kind, reason="silent_window", address=addr, quantity=qty)
         elif (
             self.faults.old_id_linger
             and self.old_station_id is not None
@@ -118,30 +233,38 @@ class MeterSim:
         ):
             pass  # 旧站号滞留，仍应答
         else:
-            return None  # 非本表站号：静默
+            return PduOutcome(kind, reason="not_current_station", address=addr, quantity=qty)
 
         fc = pdu[0]
         if fc in (0x03, 0x04):
-            addr, qty = struct.unpack(">HH", pdu[1:5])
-            if not 1 <= qty <= 125:
-                return bytes([fc | 0x80, EX_ILLEGAL_VALUE])
+            if qty is None or not 1 <= qty <= 125:
+                return PduOutcome(kind, bytes([fc | 0x80, EX_ILLEGAL_VALUE],
+                                              ), address=addr, quantity=qty)
             getter = self._holding if fc == 0x03 else self._input
             regs = []
             for i in range(qty):
                 v = getter(addr + i)
                 if v is None:
-                    return bytes([fc | 0x80, EX_ILLEGAL_ADDRESS])
+                    return PduOutcome(kind, bytes([fc | 0x80, EX_ILLEGAL_ADDRESS]),
+                                      address=addr, quantity=qty)
                 regs.append(v)
-            self.counters.requests_answered += 1
             data = struct.pack(">" + "H" * len(regs), *regs)
-            return bytes([fc, len(data)]) + data
+            resp = bytes([fc, len(data)]) + data
+            if self.faults.drop_read_responses:
+                return PduOutcome(kind, None, reason="drop_read_responses",
+                                  drop_reason="read_dropped",
+                                  address=addr, quantity=qty)
+            delay = max(0.0, self.faults.read_response_delay_s)
+            return PduOutcome(kind, resp, delay_s=delay, address=addr, quantity=qty)
 
         if fc == 0x06:
-            addr, value = struct.unpack(">HH", pdu[1:5])
-            if addr != STATION_ADDR:
-                return bytes([fc | 0x80, EX_ILLEGAL_ADDRESS])
+            _addr, value = struct.unpack(">HH", pdu[1:5])
+            if _addr != STATION_ADDR:
+                return PduOutcome(kind, bytes([fc | 0x80, EX_ILLEGAL_ADDRESS]),
+                                  address=_addr)
             if not 1 <= value <= 247:
-                return bytes([fc | 0x80, EX_ILLEGAL_VALUE])
+                return PduOutcome(kind, bytes([fc | 0x80, EX_ILLEGAL_VALUE]),
+                                  address=_addr)
             # 站号变更生效
             self.old_station_id = self.station_id
             self.station_id = value
@@ -152,16 +275,19 @@ class MeterSim:
                 self.counters.dropped_write_responses += 1
                 log.warning("station write applied (%s -> %s) but response dropped",
                             self.old_station_id, value)
-                return None  # 丢应答：写已生效，客户端只看到超时
+                return PduOutcome(kind, None, reason="drop_write_responses",
+                                  drop_reason="write_dropped", address=_addr)
             log.info("station write applied (%s -> %s)", self.old_station_id, value)
-            return pdu  # 正常回显
+            return PduOutcome(kind, pdu, address=_addr)
 
-        return bytes([fc | 0x80, EX_ILLEGAL_FUNCTION])
+        return PduOutcome(kind, bytes([fc | 0x80, EX_ILLEGAL_FUNCTION]))
 
     # ---------------- TCP 框架 ----------------
     async def handle_conn(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
         peer = writer.get_extra_info("peername")
-        log.debug("connection from %s", peer)
+        self._conn_seq += 1
+        connection_id = self._conn_seq
+        log.debug("connection %s from %s", connection_id, peer)
         try:
             while True:
                 hdr = await reader.readexactly(7)
@@ -170,16 +296,45 @@ class MeterSim:
                     log.warning("bad MBAP from %s, closing", peer)
                     break
                 pdu = await reader.readexactly(length - 1)
-                resp = await self.handle_pdu(uid, pdu)
-                if resp is None:
+                entry = self._begin_trace(connection_id, peer, tid, uid, pdu)
+
+                outcome = await self.handle_pdu(uid, pdu)
+
+                if outcome.delay_s > 0:
+                    entry["delay_ms"] = round(outcome.delay_s * 1000, 1)
+                    self.counters.delayed_read_responses += 1
+                    await asyncio.sleep(outcome.delay_s)
+
+                if outcome.resp is None:
+                    if outcome.drop_reason:
+                        self._settle(entry, "dropped", outcome.reason)
+                        if outcome.drop_reason == "read_dropped":
+                            self.counters.dropped_read_responses += 1
+                    else:
+                        self._settle(entry, "silent", outcome.reason)
                     continue  # 不应答
-                out = struct.pack(">HHHB", tid, 0, len(resp) + 1, uid) + resp
-                writer.write(out)
-                await writer.drain()
+
+                out = struct.pack(">HHHB", tid, 0, len(outcome.resp) + 1, uid) + outcome.resp
+                try:
+                    writer.write(out)
+                    await writer.drain()
+                except (ConnectionResetError, BrokenPipeError, OSError) as exc:
+                    # 迟到的应答可能因客户端已关闭连接而发不出去；如实记录
+                    self._settle(entry, "send_failed", str(exc))
+                    continue
+                is_exception = bool(outcome.resp[0] & 0x80)
+                self._settle(entry, "exception" if is_exception else "sent", sent=True)
+                if not is_exception and outcome.kind in (
+                        "read_serial", "read_holding", "read_input"):
+                    self.counters.requests_answered += 1
         except (asyncio.IncompleteReadError, ConnectionResetError):
             pass
         finally:
             writer.close()
+            try:
+                await writer.wait_closed()
+            except (ConnectionResetError, BrokenPipeError, OSError):
+                pass
 
     def state(self) -> dict:
         return {
@@ -190,6 +345,7 @@ class MeterSim:
             "silent_remaining_s": round(max(0.0, self._silent_until - time.monotonic()), 3),
             "faults": asdict(self.faults),
             "counters": asdict(self.counters),
+            "trace_size": len(self.trace),
         }
 
     def reset(self, station_id: int | None = None):
@@ -198,6 +354,7 @@ class MeterSim:
         self.faults = Faults()
         self.counters = Counters()
         self._silent_until = 0.0
+        # 收发记录是设备侧日志，不随故障/计数复位清空
 
 
 # ---------------- HTTP 控制口 ----------------
@@ -218,6 +375,20 @@ def make_control_app(sim: MeterSim):
     async def do_reset(req: ResetRequest | None = None):
         sim.reset(req.station_id if req else None)
         return sim.state()
+
+    @app.get("/control/trace")
+    async def get_trace(limit: int = Query(default=50, ge=1, le=TRACE_CAPACITY),
+                        peer_port: int | None = None,
+                        transaction_id: int | None = None,
+                        kind: str | None = None,
+                        since_ms: int | None = None,
+                        until_ms: int | None = None):
+        """逐请求收发记录（设备侧视角）。"""
+        records = sim.trace_snapshot(limit=limit, peer_port=peer_port,
+                                     transaction_id=transaction_id, kind=kind,
+                                     since_ms=since_ms, until_ms=until_ms)
+        return {"meter_id": sim.meter_id, "records": records,
+                "trace_size": len(sim.trace)}
 
     return app
 

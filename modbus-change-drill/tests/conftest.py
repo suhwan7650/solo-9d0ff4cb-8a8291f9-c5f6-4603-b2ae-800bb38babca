@@ -82,3 +82,24 @@ async def client(sims):
                 transport=httpx.ASGITransport(app=app),
                 base_url="http://test") as http:
             yield http
+
+
+@pytest.fixture
+async def evidence_client(sims):
+    """关掉后台巡检（周期 60s）的网关实例：取证测试只看自己发出的请求。"""
+    meters = tuple(
+        MeterConfig(id=r.sim.meter_id, host="127.0.0.1", port=r.modbus_port,
+                    station_id=r.sim.station_id,
+                    control_url=f"http://127.0.0.1:{r.control_port}")
+        for r in sims
+    )
+    settings = Settings(meters=meters, sample_interval_s=60.0,
+                        verify_window_s=1.0, bus_timeout_s=0.4)
+    app = create_app(settings)
+    app.state.drill  # 确保网关状态在测试里可访问
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url="http://test") as http:
+            http.app = app  # type: ignore[attr-defined]
+            yield http

@@ -21,6 +21,7 @@ class Settings:
     sample_interval_s: float = 5.0   # 后台采样周期
     verify_window_s: float = 5.0     # 默认核验窗口
     bus_timeout_s: float = 1.5       # 单次 Modbus 应答超时
+    evidence_trace_query_s: float = 2.0  # 取证查样表收发记录的 HTTP 等待上限
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -40,4 +41,6 @@ class Settings:
             sample_interval_s=float(os.environ.get("SAMPLE_INTERVAL_S", "5")),
             verify_window_s=float(os.environ.get("VERIFY_WINDOW_S", "5")),
             bus_timeout_s=float(os.environ.get("BUS_TIMEOUT_S", "1.5")),
+            evidence_trace_query_s=float(
+                os.environ.get("EVIDENCE_TRACE_QUERY_S", "2")),
         )

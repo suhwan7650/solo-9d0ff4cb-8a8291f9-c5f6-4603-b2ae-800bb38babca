@@ -30,6 +30,7 @@ services:
       SAMPLE_INTERVAL_S: "5"
       VERIFY_WINDOW_S: "5"
       BUS_TIMEOUT_S: "1.5"
+      EVIDENCE_TRACE_QUERY_S: "2"
     depends_on:
       - meter-a
       - meter-b
